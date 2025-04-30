@@ -1,9 +1,6 @@
 services:
   frontend:
-    build:
-      context: .
-      dockerfile: packages/frontend/Dockerfile
-    image: heavrnl/nexus-terminal-frontend:latest
+    image: heavrnl/nexus-terminal-frontend
     container_name: nexus-terminal-frontend
     ports:
       - "18111:80"
@@ -14,15 +11,10 @@ services:
       - nexus-terminal-network
 
   backend:
-    build:
-      context: .
-      dockerfile: packages/backend/Dockerfile
-    env_file:
-      - .env
-    image: heavrnl/nexus-terminal-backend:latest
+    image: heavrnl/nexus-terminal-backend
     container_name: nexus-terminal-backend
-    ports:
-      - "3001:3001"
+    env_file:
+      - .env    
     environment:
       NODE_ENV: production
       PORT: 3001
@@ -33,10 +25,7 @@ services:
       - nexus-terminal-network
 
   rdp:
-    build:
-      context: .
-      dockerfile: packages/rdp/Dockerfile
-    image: heavrnl/nexus-terminal-rdp:latest
+    image: heavrnl/nexus-terminal-rdp
     container_name: nexus-terminal-rdp
     environment:
       GUACD_HOST: guacd
@@ -62,3 +51,4 @@ services:
 networks:
   nexus-terminal-network:
     driver: bridge
+    name: nexus-terminal-network
