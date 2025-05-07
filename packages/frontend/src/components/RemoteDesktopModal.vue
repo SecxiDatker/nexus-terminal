@@ -432,7 +432,6 @@ watchEffect(() => {
   desiredModalHeight.value = finalHeight;
  });
  
-
 onMounted(() => {
   // 初始尺寸加载现在由 watchEffect 处理
 
