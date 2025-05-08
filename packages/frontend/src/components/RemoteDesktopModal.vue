@@ -2,6 +2,7 @@
 import { ref, onMounted, onUnmounted, watch, nextTick, computed, watchEffect } from 'vue'; 
 import { useI18n } from 'vue-i18n';
 import { useSettingsStore } from '../stores/settings.store';
+import { useConnectionsStore } from '../stores/connections.store'; // +++ Import connections store +++
 // @ts-ignore - guacamole-common-js 缺少官方类型定义
 import Guacamole from 'guacamole-common-js';
 import apiClient from '../utils/apiClient';
@@ -24,81 +25,88 @@ const rdpDisplayRef = ref<HTMLDivElement | null>(null);
 const rdpContainerRef = ref<HTMLDivElement | null>(null);
 const guacClient = ref<any | null>(null);
 const connectionStatus = ref<'disconnected' | 'connecting' | 'connected' | 'error'>('disconnected');
+const isResizing = ref(false);
+const resizeStartX = ref(0);
+const resizeStartY = ref(0);
+const initialModalWidthForResize = ref(0); // Renamed to avoid conflict if other 'initialModalWidth' exists
+const initialModalHeightForResize = ref(0); // Renamed
 const statusMessage = ref('');
 const keyboard = ref<any | null>(null);
 const mouse = ref<any | null>(null);
 const desiredModalWidth = ref(1064);
 const desiredModalHeight = ref(858);
 const isKeyboardDisabledForInput = ref(false); // 标记键盘是否因输入框聚焦而禁用
+const isMinimized = ref(false);
+const restoreButtonRef = ref<HTMLButtonElement | null>(null);
+const isDraggingRestoreButton = ref(false);
+const restoreButtonPosition = ref({ x: 16, y: window.innerHeight / 2 - 25 }); // 16px from left, vertically centered
+let dragOffsetX = 0;
+let dragOffsetY = 0;
+let hasDragged = false; // 新增 hasDragged 标志
 
 const MIN_MODAL_WIDTH = 1024;
 const MIN_MODAL_HEIGHT = 768;
 
 // Dynamically construct WebSocket URL based on environment
 let backendBaseUrl: string;
-const LOCAL_BACKEND_URL = 'ws://localhost:3001'
+const LOCAL_BACKEND_URL = 'ws://localhost:3001'; // For RDP proxy via main backend
 
-// Determine WebSocket URL based on hostname
+// Determine WebSocket URL based on hostname for RDP
 if (window.location.hostname === 'localhost') {
   backendBaseUrl = LOCAL_BACKEND_URL;
-  console.log(`[RDP 模态框] 使用 localhost WebSocket 基础 URL: ${backendBaseUrl}`);
 } else {
-  // 备选方案: 根据当前 window.location 为生产环境或其他环境构建 URL
   const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const wsHostAndPort = window.location.host;
-  backendBaseUrl = `${wsProtocol}//${wsHostAndPort}/ws`;
-  console.log(`[RDP 模态框] 使用生产环境 WebSocket 基础 URL (来自 window.location): ${backendBaseUrl}`);
+  backendBaseUrl = `${wsProtocol}//${wsHostAndPort}/ws`; // Assuming RDP proxy is at /ws path
 }
 
-const connectRdp = async () => {
+const handleConnection = async () => {
   if (!props.connection || !rdpDisplayRef.value) {
     statusMessage.value = t('remoteDesktopModal.errors.missingInfo');
     connectionStatus.value = 'error';
     return;
   }
 
+  // Clear previous display and disconnect
   while (rdpDisplayRef.value.firstChild) {
     rdpDisplayRef.value.removeChild(rdpDisplayRef.value.firstChild);
   }
-  disconnectRdp();
+  disconnectGuacamole(); // Renamed from disconnectRdp
 
   connectionStatus.value = 'connecting';
   statusMessage.value = t('remoteDesktopModal.status.fetchingToken');
 
   try {
-    const apiUrl = `connections/${props.connection.id}/rdp-session`;
+    let token: string | null = null;
+    let tunnelUrl: string = '';
+    const connectionsStore = useConnectionsStore();
 
-    const response = await apiClient.post<{ token: string }>(apiUrl);
+    if (props.connection.type === 'RDP') {
+      const apiUrl = `connections/${props.connection.id}/rdp-session`;
+      const response = await apiClient.post<{ token: string }>(apiUrl);
+      token = response.data?.token;
+      if (!token) {
+        throw new Error('RDP Token not found in API response');
+      }
+      statusMessage.value = t('remoteDesktopModal.status.connectingWs');
 
-    const token = response.data?.token;
-    if (!token) {
-         throw new Error('Token not found in API response');
-    }
-    statusMessage.value = t('remoteDesktopModal.status.connectingWs');
+      await nextTick();
+      let widthToSend = 800;
+      let heightToSend = 600;
+      const dpiToSend = 96;
 
-    // DOM 更新后获取 RDP 容器尺寸
-    await nextTick();
-
-    let widthToSend = 800; // 默认/备用宽度
-    let heightToSend = 600; // 默认/备用高度
-    const dpiToSend = 96;
-
-    if (rdpContainerRef.value) {
-        // 使用 clientWidth/clientHeight，因为它们代表可用于内容的内部尺寸
+      if (rdpContainerRef.value) {
         widthToSend = rdpContainerRef.value.clientWidth;
-        heightToSend = rdpContainerRef.value.clientHeight - 1; // 根据反馈减去 1
-        // 确保最小尺寸，必要时根据后端要求进行调整
+        heightToSend = rdpContainerRef.value.clientHeight - 1;
         widthToSend = Math.max(100, widthToSend);
         heightToSend = Math.max(100, heightToSend);
-        console.log(`计算出的 RDP 尺寸: ${widthToSend}x${heightToSend}`);
+      }
+      tunnelUrl = `${backendBaseUrl}/rdp-proxy?token=${encodeURIComponent(token)}&width=${widthToSend}&height=${heightToSend}&dpi=${dpiToSend}`;
+
     } else {
-         console.warn("RDP 容器引用不可用，无法获取尺寸。使用默认值。");
-         // 考虑设置错误状态或通知用户
+      throw new Error(`Unsupported connection type: ${props.connection.type}`);
     }
 
-    // 使用确定的基础 URL 构建后端代理端点的 URL
-    const tunnelUrl = `${backendBaseUrl}/rdp-proxy?token=${encodeURIComponent(token)}&width=${widthToSend}&height=${heightToSend}&dpi=${dpiToSend}`;
-   console.log(`[RDP 模态框] 连接到隧道: ${tunnelUrl}`); // 记录最终 URL
     // @ts-ignore
     const tunnel = new Guacamole.WebSocketTunnel(tunnelUrl);
 
@@ -107,82 +115,101 @@ const connectRdp = async () => {
       const errorCode = status.code || 'N/A';
       statusMessage.value = `${t('remoteDesktopModal.errors.tunnelError')} (${errorCode}): ${errorMessage}`;
       connectionStatus.value = 'error';
-      disconnectRdp();
+      disconnectGuacamole();
     };
 
     // @ts-ignore
     guacClient.value = new Guacamole.Client(tunnel);
-// 添加此行以启用 keep-alive (每 3 秒发送 NOP)
-    guacClient.value.keepAliveFrequency = 3000; // 毫秒
+    guacClient.value.keepAliveFrequency = 3000;
 
     rdpDisplayRef.value.appendChild(guacClient.value.getDisplay().getElement());
 
     guacClient.value.onstatechange = (state: number) => {
+      let currentStatus = '';
+      let i18nKeyPart = 'unknownState';
+
       switch (state) {
-        case 0:
-          statusMessage.value = t('remoteDesktopModal.status.idle');
-          connectionStatus.value = 'disconnected';
+        case 0: // IDLE
+          i18nKeyPart = 'idle';
+          currentStatus = 'disconnected';
           break;
-        case 1:
-          statusMessage.value = t('remoteDesktopModal.status.connectingRdp');
-          connectionStatus.value = 'connecting';
+        case 1: // CONNECTING
+          i18nKeyPart = 'connectingRdp';
+          currentStatus = 'connecting';
           break;
-        case 2:
-          statusMessage.value = t('remoteDesktopModal.status.waiting');
-          connectionStatus.value = 'connecting';
+        case 2: // WAITING
+          i18nKeyPart = 'waiting';
+          currentStatus = 'connecting';
           break;
-        case 3:
-          statusMessage.value = t('remoteDesktopModal.status.connected');
-          connectionStatus.value = 'connected';
+        case 3: // CONNECTED
+          i18nKeyPart = 'connected';
+          currentStatus = 'connected';
           setupInputListeners();
-          // 连接成功后，尝试将焦点设置到 RDP 显示区域
           nextTick(() => {
             const displayEl = guacClient.value?.getDisplay()?.getElement();
             if (displayEl && typeof displayEl.focus === 'function') {
               displayEl.focus();
-              console.log('[RDP Modal] Focused RDP display after connection.');
-            } else {
-              console.warn('[RDP Modal] Could not focus RDP display after connection.');
             }
           });
-
-          setTimeout(() => {
+          setTimeout(() => { // z-index fix for canvas
             nextTick(() => {
               if (rdpDisplayRef.value && guacClient.value) {
                 const canvases = rdpDisplayRef.value.querySelectorAll('canvas');
-              canvases.forEach((canvas) => {
-                canvas.style.zIndex = '999';
-              });
+                canvases.forEach((canvas) => { canvas.style.zIndex = '999'; });
               }
             });
           }, 100);
           break;
-        case 4:
-          statusMessage.value = t('remoteDesktopModal.status.disconnecting');
-          connectionStatus.value = 'disconnected';
+        case 4: // DISCONNECTING
+          i18nKeyPart = 'disconnecting';
+          currentStatus = 'disconnected'; // Or 'disconnecting'
           break;
-        case 5:
-          statusMessage.value = t('remoteDesktopModal.status.disconnected');
-          connectionStatus.value = 'disconnected';
+        case 5: // DISCONNECTED
+          i18nKeyPart = 'disconnected';
+          currentStatus = 'disconnected';
           break;
-        default:
-          statusMessage.value = `${t('remoteDesktopModal.status.unknownState')}: ${state}`;
       }
+      statusMessage.value = t(`remoteDesktopModal.status.${i18nKeyPart}`, { state });
+      if (currentStatus) connectionStatus.value = currentStatus as 'disconnected' | 'connecting' | 'connected' | 'error';
     };
 
     guacClient.value.onerror = (status: any) => {
       const errorMessage = status.message || 'Unknown client error';
       statusMessage.value = `${t('remoteDesktopModal.errors.clientError')}: ${errorMessage}`;
       connectionStatus.value = 'error';
-      disconnectRdp();
+      disconnectGuacamole();
     };
 
-    guacClient.value.connect(''); // 保留 '' 的更改
+    guacClient.value.connect('');
 
   } catch (error: any) {
     statusMessage.value = `${t('remoteDesktopModal.errors.connectionFailed')}: ${error.response?.data?.message || error.message || String(error)}`;
     connectionStatus.value = 'error';
-    disconnectRdp();
+    disconnectGuacamole();
+  }
+};
+
+const trySyncClipboardOnDisplayFocus = async () => {
+  if (!guacClient.value) {
+    return;
+  }
+  try {
+    const currentClipboardText = await navigator.clipboard.readText();
+    if (currentClipboardText && guacClient.value) {
+      // @ts-ignore
+      const stream = guacClient.value.createClipboardStream('text/plain');
+      // @ts-ignore
+      const writer = new Guacamole.StringWriter(stream);
+      writer.sendText(currentClipboardText);
+      writer.sendEnd();
+      console.log('[RemoteDesktopModal] Sent clipboard to RDP on display focus:', currentClipboardText.substring(0, 50) + (currentClipboardText.length > 50 ? '...' : ''));
+    }
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'NotAllowedError') {
+      // console.log('[RemoteDesktopModal] Clipboard read on display focus skipped: Document not focused or permission denied.');
+    } else {
+      console.warn('[RemoteDesktopModal] Could not read clipboard on display focus, or other error:', err);
+    }
   }
 };
 
@@ -199,6 +226,10 @@ const setupInputListeners = () => {
           if (activeElement && (activeElement.id === 'modal-width' || activeElement.id === 'modal-height')) {
             activeElement.blur();
             console.log('[RDP Modal] Blurred input field on RDP display click.');
+          }
+          // Ensure the RDP display element gets focus when clicked
+          if (displayEl && typeof displayEl.focus === 'function') {
+            displayEl.focus();
           }
         };
         displayEl.addEventListener('click', handleRdpDisplayClick);
@@ -263,6 +294,9 @@ const setupInputListeners = () => {
                 guacClient.value.sendKeyEvent(0, keysym);
              }
         };
+        
+        // Listen for display focus to sync clipboard
+        displayEl.addEventListener('focus', trySyncClipboardOnDisplayFocus);
 
     } catch (inputError) {
         console.error("Error setting up input listeners:", inputError); // 添加错误日志
@@ -278,6 +312,7 @@ const removeInputListeners = () => {
             if (displayEl) {
                 // 恢复默认光标样式
                 displayEl.style.cursor = 'default';
+                displayEl.removeEventListener('focus', trySyncClipboardOnDisplayFocus);
             }
         } catch (e) {
              console.warn("Could not reset cursor or remove listeners on display element during listener removal:", e);
@@ -315,7 +350,56 @@ const enableRdpKeyboard = () => {
   });
 };
 
-const disconnectRdp = () => {
+const minimizeModal = () => {
+  isMinimized.value = true;
+};
+
+const restoreModal = () => {
+  isMinimized.value = false;
+};
+
+const onRestoreButtonMouseDown = (event: MouseEvent) => {
+  if (!restoreButtonRef.value) return;
+  hasDragged = false; // 重置拖拽标志
+  isDraggingRestoreButton.value = true;
+  dragOffsetX = event.clientX - restoreButtonRef.value.getBoundingClientRect().left;
+  dragOffsetY = event.clientY - restoreButtonRef.value.getBoundingClientRect().top;
+  event.preventDefault();
+  document.addEventListener('mousemove', onRestoreButtonMouseMove);
+  document.addEventListener('mouseup', onRestoreButtonMouseUp);
+};
+
+const onRestoreButtonMouseMove = (event: MouseEvent) => {
+  if (!isDraggingRestoreButton.value) return;
+  hasDragged = true; // 如果鼠标移动则设置拖拽标志
+  let newX = event.clientX - dragOffsetX;
+  let newY = event.clientY - dragOffsetY;
+
+  const buttonWidth = 50;
+  const buttonHeight = 50;
+  newX = Math.max(0, Math.min(newX, window.innerWidth - buttonWidth));
+  newY = Math.max(0, Math.min(newY, window.innerHeight - buttonHeight));
+
+  restoreButtonPosition.value = { x: newX, y: newY };
+};
+
+const onRestoreButtonMouseUp = () => {
+  isDraggingRestoreButton.value = false;
+  document.removeEventListener('mousemove', onRestoreButtonMouseMove);
+  document.removeEventListener('mouseup', onRestoreButtonMouseUp);
+  // click 事件会在 mouseup 后触发。如果我们拖拽了，我们不希望 click 事件恢复模态框。
+  // handleClickRestoreButton 会检查 hasDragged。
+};
+
+const handleClickRestoreButton = () => {
+  if (!hasDragged) {
+    restoreModal();
+  }
+  // 为下一次交互重置
+  hasDragged = false;
+};
+
+const disconnectGuacamole = () => {
   removeInputListeners();
   isKeyboardDisabledForInput.value = false; // 确保状态重置
   if (guacClient.value) {
@@ -335,7 +419,7 @@ const disconnectRdp = () => {
 
 
 const closeModal = () => {
-  disconnectRdp();
+  disconnectGuacamole();
   emit('close');
 };
 
@@ -405,13 +489,12 @@ watchEffect(() => {
   desiredModalHeight.value = finalHeight;
  });
  
-
 onMounted(() => {
   // 初始尺寸加载现在由 watchEffect 处理
 
   if (props.connection) {
     nextTick(async () => {
-        await connectRdp(); // 使用初始尺寸连接
+        await handleConnection(); // 使用初始尺寸连接
         // 不再需要设置 observer
     });
   } else {
@@ -421,17 +504,24 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
-  disconnectRdp(); // 这里已经调用了 removeInputListeners
+  disconnectGuacamole(); // 这里已经调用了 removeInputListeners
+  document.removeEventListener('mousemove', onRestoreButtonMouseMove);
+  document.removeEventListener('mouseup', onRestoreButtonMouseUp);
+  // Clean up resize listeners if component is unmounted while resizing
+  if (isResizing.value) {
+    document.removeEventListener('mousemove', doResize);
+    document.removeEventListener('mouseup', stopResize);
+  }
 });
 
 watch(() => props.connection, (newConnection, oldConnection) => {
   if (newConnection && newConnection.id !== oldConnection?.id) {
      nextTick(async () => {
-        await connectRdp(); // 使用初始尺寸连接
+        await handleConnection(); // 使用初始尺寸连接
         // 不再需要设置 observer
      });
   } else if (!newConnection) {
-      disconnectRdp();
+      disconnectGuacamole();
       statusMessage.value = t('remoteDesktopModal.errors.noConnection');
       connectionStatus.value = 'error';
   }
@@ -449,19 +539,90 @@ const computedModalStyle = computed(() => {
   };
 });
 
+// Watch for modal size changes to update Guacamole client
+watchEffect(() => {
+  const currentStyle = computedModalStyle.value; // Dependency
+  if (guacClient.value && connectionStatus.value === 'connected' && rdpContainerRef.value) {
+    nextTick(() => {
+      if (rdpContainerRef.value && guacClient.value) {
+        const displayWidth = rdpContainerRef.value.offsetWidth;
+        const displayHeight = rdpContainerRef.value.offsetHeight;
+        if (displayWidth > 0 && displayHeight > 0) {
+          // console.log(`[RDP Modal] Resizing Guacamole display to: ${displayWidth}x${displayHeight} due to style change.`);
+          guacClient.value.sendSize(displayWidth, displayHeight);
+        }
+      }
+    });
+  }
+});
+
+const initResize = (event: MouseEvent) => {
+  isResizing.value = true;
+  resizeStartX.value = event.clientX;
+  resizeStartY.value = event.clientY;
+  initialModalWidthForResize.value = desiredModalWidth.value;
+  initialModalHeightForResize.value = desiredModalHeight.value;
+
+  document.addEventListener('mousemove', doResize);
+  document.addEventListener('mouseup', stopResize);
+  event.preventDefault();
+};
+
+const doResize = (event: MouseEvent) => {
+  if (!isResizing.value) return;
+
+  const deltaX = event.clientX - resizeStartX.value;
+  const deltaY = event.clientY - resizeStartY.value;
+
+  let newWidth = initialModalWidthForResize.value + deltaX;
+  let newHeight = initialModalHeightForResize.value + deltaY;
+
+  newWidth = Math.max(MIN_MODAL_WIDTH, newWidth);
+  newHeight = Math.max(MIN_MODAL_HEIGHT, newHeight);
+
+  desiredModalWidth.value = newWidth;
+  desiredModalHeight.value = newHeight;
+};
+
+const stopResize = () => {
+  if (!isResizing.value) return;
+  isResizing.value = false;
+  document.removeEventListener('mousemove', doResize);
+  document.removeEventListener('mouseup', stopResize);
+  // Guacamole size update is handled by the watchEffect above
+};
+
 </script>
 <template>
-  <div class="fixed inset-0 z-50 flex items-center justify-center bg-overlay p-4">
-     <div
-        :style="computedModalStyle"
-        class="bg-background text-foreground rounded-lg shadow-xl flex flex-col overflow-hidden border border-border"
-     >
+  <div
+    :class="[
+      'fixed inset-0 z-50 flex items-center justify-center p-4',
+      isMinimized ? '' : 'bg-overlay',
+      isMinimized ? 'pointer-events-none' : '' // 允许恢复按钮接收事件
+    ]"
+  >
+    <button
+      ref="restoreButtonRef"
+      v-if="isMinimized"
+      @mousedown="onRestoreButtonMouseDown"
+      @click="handleClickRestoreButton"
+      :style="{ left: `${restoreButtonPosition.x}px`, top: `${restoreButtonPosition.y}px`, width: '50px', height: '50px' }"
+      class="fixed z-[100] flex items-center justify-center bg-primary text-white rounded-full shadow-lg hover:bg-primary-dark focus:outline-none focus:ring-2 focus:ring-primary focus:ring-opacity-50 pointer-events-auto cursor-grab active:cursor-grabbing"
+      :title="t('common.restore')"
+    >
+      <i class="fas fa-window-restore fa-lg"></i>
+    </button>
+    <div
+      v-show="!isMinimized"
+      :style="computedModalStyle"
+      class="bg-background text-foreground rounded-lg shadow-xl flex flex-col overflow-hidden border border-border pointer-events-auto relative"
+    >
       <div class="flex items-center justify-between p-3 border-b border-border flex-shrink-0">
         <h3 class="text-base font-semibold truncate">
           <i class="fas fa-desktop mr-2 text-text-secondary"></i>
           {{ t('remoteDesktopModal.title') }} - {{ props.connection?.name || props.connection?.host || t('remoteDesktopModal.titlePlaceholder') }}
         </h3>
-        <div class="flex items-center space-x-2">
+        <div class="flex items-center space-x-1">
             <span class="text-xs px-2 py-0.5 rounded"
                   :class="{
                     'bg-yellow-200 text-yellow-800': connectionStatus === 'connecting',
@@ -471,6 +632,13 @@ const computedModalStyle = computed(() => {
                   }">
               {{ t('remoteDesktopModal.status.' + connectionStatus) }}
             </span>
+            <button
+                @click="minimizeModal"
+                class="text-text-secondary hover:text-foreground transition-colors duration-150 p-1 rounded hover:bg-hover"
+                :title="t('common.minimize')"
+            >
+                <i class="fas fa-window-minimize fa-sm"></i>
+            </button>
              <button
                 @click="closeModal"
                 class="text-text-secondary hover:text-foreground transition-colors duration-150 p-1 rounded hover:bg-hover"
@@ -491,7 +659,7 @@ const computedModalStyle = computed(() => {
               <i v-else class="fas fa-exclamation-triangle fa-2x mb-3 text-red-400"></i>
               <p class="text-sm">{{ statusMessage }}</p>
                <button v-if="connectionStatus === 'error'"
-                       @click="() => connectRdp()"
+                       @click="() => handleConnection()"
                        class="mt-4 px-3 py-1 bg-primary text-white rounded text-xs hover:bg-primary-dark">
                  {{ t('common.retry') }}
                </button>
@@ -523,17 +691,23 @@ const computedModalStyle = computed(() => {
             />
              <!-- 添加重新连接按钮 -->
              <button
-                @click="connectRdp"
-                :disabled="connectionStatus === 'connecting'"
-                class="px-4 py-2 bg-button text-button-text rounded-md shadow-sm hover:bg-button-hover focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-primary disabled:opacity-50 disabled:cursor-not-allowed transition duration-150 ease-in-out"
-                :title="t('remoteDesktopModal.reconnectTooltip')"
+               @click="handleConnection"
+               :disabled="connectionStatus === 'connecting'"
+               class="px-4 py-2 bg-button text-button-text rounded-md shadow-sm hover:bg-button-hover focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-primary disabled:opacity-50 disabled:cursor-not-allowed transition duration-150 ease-in-out"
+               :title="t('remoteDesktopModal.reconnectTooltip')"
              >
-                {{ t('common.reconnect') }}
+               {{ t('common.reconnect') }}
              </button>
          </div>
        </div>
-    </div>
-  </div>
+       <!-- Resize Handle -->
+       <div
+         class="absolute bottom-0 right-0 w-4 h-4 cursor-nwse-resize z-10 bg-transparent hover:bg-primary-dark hover:bg-opacity-30"
+         title="Resize"
+         @mousedown.stop="initResize"
+       ></div>
+   </div>
+ </div>
 </template>
 <style scoped>
 .rdp-display-container {
